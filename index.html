@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111">
+<title>Kart Control</title>
+<style>
+  :root { --bg:#111; --card:#1d1d1f; --line:#333; --txt:#f2f2f2; --dim:#999; --go:#22c55e; --stop:#ef4444; --warn:#f59e0b; --sel:#3b82f6; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:16px/1.3 system-ui,-apple-system,sans-serif; padding:12px 12px 40px; }
+  header { display:flex; gap:8px; align-items:center; position:sticky; top:0; background:var(--bg); padding:4px 0 10px; z-index:1; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  header small { color:var(--dim); font-weight:400; display:block; font-size:13px; }
+  button { font:inherit; font-weight:600; border:0; border-radius:12px; padding:14px 10px; color:var(--txt); background:#2c2c2e; min-height:48px; }
+  button:disabled { opacity:.35; }
+  .add { width:100%; background:var(--sel); font-size:18px; margin:4px 0 12px; }
+  .stopall { background:var(--stop); padding:12px 16px; }
+  .card { background:var(--card); border:2px solid var(--line); border-radius:16px; padding:12px; margin-bottom:12px; }
+  .card.riding { border-color:var(--go); }
+  .card.off { opacity:.55; }
+  .top { display:flex; align-items:baseline; gap:8px; }
+  .name { font-size:20px; font-weight:700; flex:1; background:none; padding:0; min-height:0; text-align:left; }
+  .bat { font-weight:700; }
+  .bat.low { color:var(--warn); }
+  .state { font-size:28px; font-weight:800; margin:6px 0 10px; }
+  .state.riding { color:var(--go); }
+  .alert { background:var(--stop); border-radius:8px; padding:8px; margin:0 0 10px; font-weight:600; }
+  .row { display:grid; gap:6px; margin-bottom:6px; }
+  .r3 { grid-template-columns:repeat(3,1fr); } .r4 { grid-template-columns:repeat(4,1fr); }
+  .speed.on { background:var(--sel); }
+  .go { background:var(--go); color:#000; }
+  .stop { background:var(--stop); width:100%; font-size:18px; }
+  .lbl { color:var(--dim); font-size:13px; margin:8px 0 4px; }
+  .empty { color:var(--dim); text-align:center; padding:30px 10px; }
+  .note { background:#3a2a00; border-radius:12px; padding:12px; margin-bottom:12px; }
+  details { margin-top:24px; color:var(--dim); }
+  details label { display:block; margin:12px 0 4px; color:var(--txt); }
+  details input { width:100%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kart Control<small id="rides">Rides today: 0</small></h1>
+  <button class="stopall" id="stopAll" disabled>STOP ALL</button>
+</header>
+
+<div class="note" id="nobt" hidden>
+  This phone's browser can't use Bluetooth.<br>Android: open this link in <b>Chrome</b>.<br>iPhone: install the free <b>Bluefy</b> app and open the link there.
+</div>
+
+<button class="add" id="add">+ Add kart</button>
+<div id="karts"><div class="empty">Turn on Bluetooth, stand next to a kart, tap <b>+ Add kart</b>.</div></div>
+
+<details>
+  <summary>Owner settings (all karts)</summary>
+  <label>Top speed: <b id="vMax"></b></label><input type="range" id="sMax" min="6" max="38">
+  <label>Power: <b id="vPow"></b></label><input type="range" id="sPow" min="50" max="100">
+  <label>Pedal sensitivity: <b id="vSen"></b></label><input type="range" id="sSen" min="50" max="100">
+  <p><button id="apply" style="width:100%">Apply to all connected karts</button></p>
+  <p>Kart names are only saved on this phone. Tap a kart's name to change it.</p>
+</details>
+
+<script>
+// Protocol from GO-KART 1.0.2 APK. See PROTOCOL.md. BLE service AB00, write AB01, notify AB02.
+// Every frame is 20 bytes: AA 55 <payload b2..b15> <cmd> 14 00 5A. Multi-byte values are little-endian.
+const SVC = 0xab00, WR = 0xab01, NT = 0xab02;
+const MODES = [['Slow', 2], ['Medium', 1], ['Fast', 0]];   // kart mode byte: 0 = racing, 1 = intermediate, 2 = novice
+const TIMES = [5, 10, 15, 20];
+const FAULTS = [[1,'Left motor sensor'],[2,'Left motor current'],[8,'Left motor overcurrent'],[16,'Left motor too hot'],
+  [256,'Right motor sensor'],[512,'Right motor current'],[2048,'Right motor overcurrent'],[4096,'Right motor too hot'],[32768,'Communication fault']];
+
+function frame(cmd, bytes) {           // bytes: {index: value}
+  const f = new Uint8Array(20);
+  f.set([0xaa, 0x55]); f.set([cmd, 0x14, 0x00, 0x5a], 16);
+  for (const i in bytes) f[i] = bytes[i] & 0xff;
+  return f;
+}
+// 0x85: mode + on/off. The vendor app's "Lock" button toggles b5; picking a mode sends b5=1.
+const cmdPower = (k, mode, on) => frame(0x85, {4: mode, 5: on ? 1 : 0, 12: k.s.light});
+// 0x86: settings block, resent whole with current values. b12=1 marks a speed change (vendor behaviour).
+const cmdSettings = (k, max, pow, sen) => frame(0x86, {2: max, 3: pow, 4: sen, 6: k.s.closeTime, 7: k.s.remaining, 11: k.s.lock, 12: 1});
+// 0x87: ride timer in minutes.
+const cmdTimer = min => frame(0x87, {9: min});
+
+function parse(k, d) {                 // d: DataView of a notification
+  if (d.byteLength < 20) return;
+  const cmd = d.getUint8(d.byteLength - 4), p = o => d.getUint8(2 + o), u16 = o => d.getUint16(2 + o, true), s16 = o => d.getInt16(2 + o, true);
+  if (cmd === 0xc2) Object.assign(k.s, {volts: u16(0) / 100, speed: s16(2), remaining: s16(8)});
+  if (cmd === 0xc5) Object.assign(k.s, {battery: p(6), faults: u16(8), closeTime: p(10), maxSpeed: p(11), power: p(12), sens: p(13), gotC5: true});
+  if (cmd === 0xc9) Object.assign(k.s, {mode: p(0), light: p(2), lock: p(5), on: p(13), gotC9: true});
+  render();
+}
+
+const karts = new Map();               // device.id -> kart
+const names = JSON.parse(localStorage.kartNames || '{}');
+const today = new Date().toDateString();
+let log = JSON.parse(localStorage.rideLog || '{}'); if (log.day !== today) log = {day: today, n: 0};
+
+async function connect(device) {
+  let k = karts.get(device.id);
+  if (!k) {
+    k = {device, s: {}, q: Promise.resolve(), live: false};
+    karts.set(device.id, k);
+    device.addEventListener('gattserverdisconnected', () => { k.live = false; k.s.gotC5 = k.s.gotC9 = false; render(); setTimeout(() => connect(device), 2000); });
+  }
+  if (k.live) return;
+  try {
+    const svc = await (await device.gatt.connect()).getPrimaryService(SVC);
+    k.wr = await svc.getCharacteristic(WR);
+    const nt = await svc.getCharacteristic(NT);
+    nt.addEventListener('characteristicvaluechanged', e => parse(k, e.target.value));
+    await nt.startNotifications();
+    k.live = true;
+  } catch (e) { console.warn(device.name, e); setTimeout(() => connect(device), 4000); }
+  render();
+}
+
+function send(k, bytes) {              // GATT writes must not overlap: queue per kart
+  k.q = k.q.then(() => k.wr.properties.write ? k.wr.writeValueWithResponse(bytes) : k.wr.writeValueWithoutResponse(bytes))
+    .catch(e => console.warn('write failed', e));
+  return k.q;
+}
+const ready = k => k.live && k.s.gotC5 && k.s.gotC9;   // never send before the kart has told us its real state
+
+async function startRide(k, min) {
+  const already = k.s.on === 1 && k.s.remaining > 0;   // changing the time of a live ride isn't a new ride
+  await send(k, cmdPower(k, k.s.mode, true));
+  await send(k, cmdTimer(min));
+  if (!already) log.n++; localStorage.rideLog = JSON.stringify(log); render();
+}
+const stop = k => send(k, cmdPower(k, k.s.mode, false));
+const setMode = (k, mode) => { k.s.mode = mode; send(k, cmdPower(k, mode, k.s.on)); };
+
+const $ = id => document.getElementById(id);
+const label = k => names[k.device.id] || k.device.name || 'Kart';
+const clock = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+function card(k) {                     // built once per kart; render() only updates text and classes
+  const c = document.createElement('div');
+  c.className = 'card';
+  c.innerHTML = `
+    <div class="top"><button class="name"></button><span class="bat"></span></div>
+    <div class="state"></div>
+    <div class="alert" hidden></div>
+    <div class="lbl">Speed</div>
+    <div class="row r3">${MODES.map(([t, m]) => `<button class="speed" data-m="${m}">${t}</button>`).join('')}</div>
+    <div class="lbl ride"></div>
+    <div class="row r4">${TIMES.map(t => `<button class="go" data-t="${t}">${t} min</button>`).join('')}</div>
+    <button class="stop">STOP</button>`;
+  const q = sel => c.querySelector(sel);
+  q('.name').onclick = () => { const n = prompt('Kart name', label(k)); if (n) { names[k.device.id] = n.trim(); localStorage.kartNames = JSON.stringify(names); render(); } };
+  c.querySelectorAll('[data-m]').forEach(b => b.onclick = () => setMode(k, +b.dataset.m));
+  c.querySelectorAll('[data-t]').forEach(b => b.onclick = () => startRide(k, +b.dataset.t));
+  q('.stop').onclick = () => stop(k);
+  return c;
+}
+
+function render() {
+  $('rides').textContent = `Rides today: ${log.n}`;
+  $('stopAll').disabled = ![...karts.values()].some(ready);
+  if (!karts.size) return;
+  const list = [...karts.values()].sort((a, b) => label(a).localeCompare(label(b), undefined, {numeric: true}));
+  if ($('karts').querySelector('.empty')) $('karts').innerHTML = '';
+  list.forEach((k, i) => {
+    const s = k.s, ok = ready(k), riding = ok && s.on === 1 && s.remaining > 0, c = k.el ||= card(k), q = sel => c.querySelector(sel);
+    const faults = FAULTS.filter(([bit]) => s.faults & bit).map(([, t]) => t);
+    c.classList.toggle('riding', riding); c.classList.toggle('off', !k.live);
+    q('.name').textContent = label(k);
+    q('.bat').textContent = s.battery != null ? `🔋 ${s.battery}%` : '';
+    q('.bat').classList.toggle('low', s.battery <= 20);
+    q('.state').textContent = !k.live ? 'Not connected…' : !ok ? 'Connecting…' : riding ? `Riding ${clock(s.remaining)}` : s.on ? 'Ready' : 'Stopped';
+    q('.state').classList.toggle('riding', riding);
+    q('.ride').textContent = riding ? 'Change time left' : 'Start ride';
+    q('.alert').hidden = !faults.length; q('.alert').textContent = '⚠ ' + faults.join(', ');
+    c.querySelectorAll('[data-m]').forEach(b => b.classList.toggle('on', ok && s.mode === +b.dataset.m));
+    c.querySelectorAll('.row button, .stop').forEach(b => b.disabled = !ok);
+    const box = $('karts');            // only move a card when the sort order changed, never mid-tap
+    if (box.children[i] !== c) box.insertBefore(c, box.children[i] || null);
+  });
+  const first = list.find(ready);
+  if (first && !document.querySelector('details').open) { $('sMax').value = first.s.maxSpeed; $('sPow').value = first.s.power; $('sSen').value = first.s.sens; }
+  ['Max', 'Pow', 'Sen'].forEach(x => $('v' + x).textContent = $('s' + x).value);
+}
+
+$('add').onclick = async () => {
+  try {
+    const d = await navigator.bluetooth.requestDevice({filters: [{namePrefix: 'GO-KART'}, {namePrefix: 'HOVER'}, {services: [SVC]}], optionalServices: [SVC]});
+    await connect(d);
+  } catch (e) { if (e.name !== 'NotFoundError') alert('Could not connect: ' + e.message); }
+};
+$('stopAll').onclick = () => karts.forEach(k => ready(k) && stop(k));
+$('apply').onclick = () => {
+  const [max, pow, sen] = ['sMax', 'sPow', 'sSen'].map(id => +$(id).value);
+  karts.forEach(k => ready(k) && send(k, cmdSettings(k, max, pow, sen)));
+};
+document.querySelectorAll('input[type=range]').forEach(i => i.oninput = render);
+
+if (!navigator.bluetooth) { $('nobt').hidden = false; $('add').disabled = true; }
+else if (navigator.bluetooth.getDevices) navigator.bluetooth.getDevices().then(ds => ds.forEach(connect));   // reconnect karts from last time
+render();
+</script>
+</body>
+</html>
