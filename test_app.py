@@ -1,6 +1,6 @@
 """End-to-end test: loads index.html in headless Chromium with a fake kart behind navigator.bluetooth.
 
-Run: /home/linuxbrew/.linuxbrew/bin/python3.14 -I test_app.py
+Run: /home/linuxbrew/.linuxbrew/bin/python3.14 -I test_app.py   (URL=https://ibby.is-a.dev/kart-control/ to test live)
 Checks the exact bytes each button writes against the vendor protocol (PROTOCOL.md).
 """
 import functools, http.server, os, pathlib, threading
@@ -31,7 +31,7 @@ def main():
     http.server.SimpleHTTPRequestHandler.log_message = lambda *a: None
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f'http://127.0.0.1:{srv.server_port}/index.html'
+    url = os.environ.get('URL') or f'http://127.0.0.1:{srv.server_port}/index.html'   # URL= tests the live site
     ok = True
     def check(name, cond, got=''):
         nonlocal ok
