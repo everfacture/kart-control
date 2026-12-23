@@ -14,15 +14,21 @@ Code lives in `com.wx.bluetooth.parse.BTPackage` (writes) and `BTOTOParseImpl` (
 
 ### Writes
 Each write sends the full parameter set: current values with one field changed.
-- **0x85 mode/power**: b4 = Mode, b5 = Shutdown flag (default 1), b12 = LightActivate
+- **0x85 mode/power**: b4 = Mode, b5 = Shutdown flag (default 1), b12 = LightActivate. b5: 1 = can drive, 0 = locked (STOP), the opposite of what the kart reports in 0xC9 @13
 - **0x86 params**: b2 MaxSpeed (slider+6), b3 Strength/power (slider+50), b4 Sensitivity (slider+50), b6 CloseTime (auto-off, min),
-  b7 RemainingTime, b8 RunningHeartbeat, b9 CorneringSwitch, b10 CorneringHeartbeat, b11 Lock, b12 NoTime/"not timed" (1 when MaxSpeed changes)
+  b7 RemainingTime, b8 RunningHeartbeat, b9 CorneringSwitch, b10 CorneringHeartbeat, b11 Lock, b12 NoTime.
+  The vendor's "Not timed" menu choice sends this frame with b12=1, and so does every settings slider. So a settings change may cancel a running time limit.
 - **0x87 ride timer**: b9 = RemainingTime (minutes)
+
+The vendor app has no "start ride" sequence: lock, mode and timer are separate buttons, each sending one frame. So there is no vendor order for
+power-on and timer, and nothing shows whether a locked kart accepts a timer. We send power-on, then timer, and stop the kart if the timer doesn't take.
 
 ### Reads (notifications, CMD at len-4). Payload = bytes 2..15
 - **0xC2 live**: u16 voltage @0, s16 speed @2, total mileage @4..7, s16 remaining time @8, s16 system temp @10, u8 usage time @12
 - **0xC5 status**: s16 open time @4, u8 battery % @6, u16 fault bitmask @8, u8 CloseTime @10, MaxSpeed @11, Strength @12, Sensitivity @13
   Fault bits: 1, 2, 8, 16, 256, 512, 2048, 4096, 32768. The text labels are in the `arr_diagnostics_item` string array.
 - **0xC9 state**: Mode @0, Gyro @1, LightActivate @2, SpeedLimit @3, TurnLight @4, Lock @5, Cycling @6, RGB @7-9, light state/brightness/model @10-12, Shutdown @13
+  Shutdown @13: 1 = locked, 0 = can drive. The vendor app (`MainActivity.onUpdateInfo`) shows the closed padlock for 1 and the open one otherwise,
+  and its lock button (`onDeBounceClick`) sends b5=1 when this reads 1 and b5=0 when it doesn't, which only toggles if the two are opposites.
 
 Modes in the UI: Beginner/Novice, Intermediate, Advanced/Racing.

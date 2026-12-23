@@ -26,6 +26,11 @@
   .state { font-size:28px; font-weight:800; margin:6px 0 10px; }
   .state.riding { color:var(--go); }
   .alert { background:var(--stop); border-radius:8px; padding:8px; margin:0 0 10px; font-weight:600; }
+  .card.bad { border-color:var(--stop); opacity:1; }
+  .bad .state, #urgent { color:var(--stop); }
+  #urgent { font-weight:700; font-size:15px; } #urgent[hidden] { display:none; }
+  .danger { background:var(--stop); border-radius:12px; padding:12px; margin-top:8px; font-size:18px; font-weight:700; }
+  .danger button { width:100%; margin-top:10px; background:#111; }
   .row { display:grid; gap:6px; margin-bottom:6px; }
   .r3 { grid-template-columns:repeat(3,1fr); } .r4 { grid-template-columns:repeat(4,1fr); }
   .speed.on { background:var(--sel); }
@@ -41,7 +46,7 @@
 </head>
 <body>
 <header>
-  <h1>Kart Control<small id="rides">Rides today: 0</small></h1>
+  <h1>Kart Control<small id="rides">Rides today: 0</small><small id="urgent" hidden></small></h1>
   <button class="stopall" id="stopAll" disabled>STOP ALL</button>
 </header>
 
@@ -58,6 +63,7 @@
   <label>Power: <b id="vPow"></b></label><input type="range" id="sPow" min="50" max="100">
   <label>Pedal sensitivity: <b id="vSen"></b></label><input type="range" id="sSen" min="50" max="100">
   <p><button id="apply" style="width:100%">Apply to all connected karts</button></p>
+  <p id="skipped" hidden></p>
   <p>Kart names are only saved on this phone. Tap a kart's name to change it.</p>
 </details>
 
@@ -76,9 +82,13 @@ function frame(cmd, bytes) {           // bytes: {index: value}
   for (const i in bytes) f[i] = bytes[i] & 0xff;
   return f;
 }
+const RETRY = 700, WARN = 3000;        // ms between STOP attempts; ms before an unconfirmed STOP shouts
+const HUNG = 3000;                     // ms before a write that never answers gets its link reset
+const LIMIT = 6000;                    // ms after Start for the kart to show a countdown, or we stop it
 // 0x85: mode + on/off. The vendor app's "Lock" button toggles b5; picking a mode sends b5=1.
 const cmdPower = (k, mode, on) => frame(0x85, {4: mode, 5: on ? 1 : 0, 12: k.s.light});
-// 0x86: settings block, resent whole with current values. b12=1 marks a speed change (vendor behaviour).
+// 0x86: settings block, resent whole with current values. b12=1 like the vendor app, which sends this same frame for
+// "Not timed", so it may wipe a running time limit: never send it to a kart mid-ride.
 const cmdSettings = (k, max, pow, sen) => frame(0x86, {2: max, 3: pow, 4: sen, 6: k.s.closeTime, 7: k.s.remaining, 11: k.s.lock, 12: 1});
 // 0x87: ride timer in minutes.
 const cmdTimer = min => frame(0x87, {9: min});
@@ -88,21 +98,25 @@ function parse(k, d) {                 // d: DataView of a notification
   const cmd = d.getUint8(d.byteLength - 4), p = o => d.getUint8(2 + o), u16 = o => d.getUint16(2 + o, true), s16 = o => d.getInt16(2 + o, true);
   if (cmd === 0xc2) Object.assign(k.s, {volts: u16(0) / 100, speed: s16(2), remaining: s16(8)});
   if (cmd === 0xc5) Object.assign(k.s, {battery: p(6), faults: u16(8), closeTime: p(10), maxSpeed: p(11), power: p(12), sens: p(13), gotC5: true});
-  if (cmd === 0xc9) Object.assign(k.s, {mode: p(0), light: p(2), lock: p(5), on: p(13), gotC9: true});
-  render();
+  // The kart reports "Shutdown", the opposite of the on/off byte we write: 1 = locked, anything else = can drive.
+  if (cmd === 0xc9) { Object.assign(k.s, {mode: p(0), light: p(2), lock: p(5), on: p(13) === 1 ? 0 : 1, gotC9: true}); k.lost = false; }
+  if (k.timed && k.s.remaining > 0) { clearTimeout(k.limit); k.limit = 0; }   // countdown seen: the time limit took
+  settle(k); render();
 }
 
 const karts = new Map();               // device.id -> kart
 const names = JSON.parse(localStorage.kartNames || '{}');
 const today = new Date().toDateString();
+const unstopped = JSON.parse(localStorage.unstopped || '{}');   // karts with an unconfirmed STOP, so a page reload can't forget one
 let log = JSON.parse(localStorage.rideLog || '{}'); if (log.day !== today) log = {day: today, n: 0};
 
 async function connect(device) {
   let k = karts.get(device.id);
   if (!k) {
-    k = {device, s: {}, q: Promise.resolve(), live: false};
+    k = {device, s: {}, jobs: [], live: false};
+    if (unstopped[device.id]) Object.assign(k, {halt: 'pending', since: Date.now()});
     karts.set(device.id, k);
-    device.addEventListener('gattserverdisconnected', () => { k.live = false; k.s.gotC5 = k.s.gotC9 = false; render(); setTimeout(() => connect(device), 2000); });
+    device.addEventListener('gattserverdisconnected', () => { drop(k); reconnect(k, 2000); });
   }
   if (k.live) return;
   try {
@@ -112,25 +126,88 @@ async function connect(device) {
     nt.addEventListener('characteristicvaluechanged', e => parse(k, e.target.value));
     await nt.startNotifications();
     k.live = true;
-  } catch (e) { console.warn(device.name, e); setTimeout(() => connect(device), 4000); }
+    chase(k);                          // a STOP the kart never confirmed goes out before anything else
+  } catch (e) { console.warn(device.name, e); reconnect(k, 4000); }
+  render();
+}
+function reconnect(k, ms) { clearTimeout(k.again); k.again = setTimeout(() => connect(k.device), k.halt === 'pending' ? 500 : ms); }
+function drop(k) {
+  if (!k.live) return;
+  k.lost = riding(k); k.live = k.s.gotC5 = k.s.gotC9 = false;
+  k.abort?.(new Error('link lost'));
   render();
 }
 
-function send(k, bytes) {              // GATT writes must not overlap: queue per kart
-  k.q = k.q.then(() => k.wr.properties.write ? k.wr.writeValueWithResponse(bytes) : k.wr.writeValueWithoutResponse(bytes))
-    .catch(e => console.warn('write failed', e));
-  return k.q;
+// GATT writes must not overlap: queue per kart. Resolves true only if the write went through.
+function send(k, bytes, first) {
+  return new Promise(done => { k.jobs[first ? 'unshift' : 'push']({bytes, done}); pump(k); });
 }
-const ready = k => k.live && k.s.gotC5 && k.s.gotC9;   // never send before the kart has told us its real state
+async function pump(k) {
+  if (k.busy) return;
+  k.busy = true;
+  while (k.jobs.length) { const {bytes, done} = k.jobs.shift(); done(await write(k, bytes)); }
+  k.busy = false;
+}
+async function write(k, bytes) {
+  // The one gate for "STOP stays stopped": whatever was queued, nothing that can start the kart leaves after STOP.
+  if (!k.live || k.halt && (bytes[16] === 0x87 || bytes[16] === 0x85 && bytes[5])) return false;
+  let t;
+  try {
+    await Promise.race([
+      k.wr.properties.write ? k.wr.writeValueWithResponse(bytes) : k.wr.writeValueWithoutResponse(bytes),
+      new Promise((_, no) => { k.abort = no; t = setTimeout(() => { drop(k); reconnect(k, 500); k.device.gatt.disconnect(); }, HUNG); })]);
+    return true;
+  } catch (e) { console.warn('write failed', e); return false; }
+  finally { clearTimeout(t); }
+}
+const ready = k => k.live && k.s.gotC5 && k.s.gotC9;   // only STOP may be sent before the kart has told us its real state
+const riding = k => k.s.on === 1 && (k.s.remaining > 0 || !!k.limit);
 
-async function startRide(k, min) {
-  const already = k.s.on === 1 && k.s.remaining > 0;   // changing the time of a live ride isn't a new ride
-  await send(k, cmdPower(k, k.s.mode, true));
-  await send(k, cmdTimer(min));
+async function startRide(k, min) {     // the only place that lifts a STOP
+  if (!ready(k) || k.halt === 'pending') return;
+  const already = riding(k);           // changing the time of a live ride isn't a new ride
+  k.halt = k.why = ''; k.timed = false; k.s.on = 1;
+  clearTimeout(k.limit); k.limit = setTimeout(() => stop(k, 'Time limit failed'), LIMIT);
+  const why = !await send(k, cmdPower(k, k.s.mode, true)) ? 'Start failed' : !await send(k, cmdTimer(min)) ? 'Time limit failed' : '';
+  if (k.halt) return;                  // STOP was pressed meanwhile, and it wins
+  if (why) return stop(k, why);
+  k.timed = true;
   if (!already) log.n++; localStorage.rideLog = JSON.stringify(log); render();
 }
-const stop = k => send(k, cmdPower(k, k.s.mode, false));
-const setMode = (k, mode) => { k.s.mode = mode; send(k, cmdPower(k, mode, k.s.on)); };
+
+// k.halt: '' = may run, 'pending' = STOP not confirmed yet, 'done' = kart confirmed it is off. Only startRide clears it.
+const cmdStop = k => cmdPower(k, k.s.mode ?? 2, false);
+function stop(k, why = '') {
+  clearTimeout(k.limit); k.limit = 0;
+  if (k.halt === 'done') { if (k.live) send(k, cmdStop(k), true); return; }
+  if (!k.halt) Object.assign(k, {halt: 'pending', since: Date.now(), sent: false, why});
+  chase(k);
+}
+function chase(k) {                    // resend STOP until settle() sees the kart confirm it
+  clearTimeout(k.chaser);
+  if (k.halt === 'pending') {
+    k.chaser = setTimeout(() => chase(k), RETRY);
+    if (k.live && !k.stopping) {
+      k.stopping = true;
+      send(k, cmdStop(k), true).then(ok => { k.stopping = false; k.sent ||= ok; settle(k); render(); });
+    }
+  }
+  render();
+}
+function settle(k) {
+  // Confirmed = STOP went through, the kart says locked AND it isn't rolling. Speed is there because the locked bit is unproven.
+  if (k.halt === 'pending' && k.sent && k.s.on === 0 && !k.s.speed) { k.halt = 'done'; k.lost = false; }
+  else if (k.halt === 'done' && k.s.on === 1) { k.halt = ''; stop(k, k.why); }   // came back on by itself: stop it again
+}
+function stoppedByHand(k) { k.halt = 'done'; k.s.on = 0; k.lost = false; k.why = ''; render(); }   // if the kart then says it's on, settle() stops it again
+const setMode = (k, mode) => { k.s.mode = mode; send(k, cmdPower(k, mode, k.s.on && !k.halt)); };
+
+function warning(k) {
+  if (k.halt === 'pending' && (!k.live || Date.now() - k.since > WARN))
+    return 'STOP NOT CONFIRMED. This kart may still be moving. Stop it by hand now. ' + (k.live ? 'The app is still sending STOP.' : 'No connection: STOP will be sent when it reconnects.');
+  if (k.lost && !k.halt) return 'LOST CONTACT mid-ride. This kart may still be moving. Go to it and be ready to stop it by hand.';
+  return '';
+}
 
 const $ = id => document.getElementById(id);
 const label = k => names[k.device.id] || k.device.name || 'Kart';
@@ -147,37 +224,49 @@ function card(k) {                     // built once per kart; render() only upd
     <div class="row r3">${MODES.map(([t, m]) => `<button class="speed" data-m="${m}">${t}</button>`).join('')}</div>
     <div class="lbl ride"></div>
     <div class="row r4">${TIMES.map(t => `<button class="go" data-t="${t}">${t} min</button>`).join('')}</div>
-    <button class="stop">STOP</button>`;
+    <button class="stop">STOP</button>
+    <div class="danger" role="alert" hidden><span></span><button>I've stopped it by hand</button></div>`;
   const q = sel => c.querySelector(sel);
   q('.name').onclick = () => { const n = prompt('Kart name', label(k)); if (n) { names[k.device.id] = n.trim(); localStorage.kartNames = JSON.stringify(names); render(); } };
   c.querySelectorAll('[data-m]').forEach(b => b.onclick = () => setMode(k, +b.dataset.m));
   c.querySelectorAll('[data-t]').forEach(b => b.onclick = () => startRide(k, +b.dataset.t));
   q('.stop').onclick = () => stop(k);
+  q('.danger button').onclick = () => stoppedByHand(k);
   return c;
 }
 
 function render() {
   $('rides').textContent = `Rides today: ${log.n}`;
-  $('stopAll').disabled = ![...karts.values()].some(ready);
+  $('stopAll').disabled = !karts.size;
   if (!karts.size) return;
   const list = [...karts.values()].sort((a, b) => label(a).localeCompare(label(b), undefined, {numeric: true}));
   if ($('karts').querySelector('.empty')) $('karts').innerHTML = '';
   list.forEach((k, i) => {
-    const s = k.s, ok = ready(k), riding = ok && s.on === 1 && s.remaining > 0, c = k.el ||= card(k), q = sel => c.querySelector(sel);
+    const s = k.s, ok = ready(k), pending = k.halt === 'pending', run = ok && !pending && s.on === 1 && s.remaining > 0, c = k.el ||= card(k), q = sel => c.querySelector(sel);
     const faults = FAULTS.filter(([bit]) => s.faults & bit).map(([, t]) => t);
-    c.classList.toggle('riding', riding); c.classList.toggle('off', !k.live);
+    const warn = warning(k), why = k.why && k.why + (pending ? '. Stopping this kart. ' : ', so the app stopped this kart. Tap a time to try again.');
+    c.classList.toggle('riding', run); c.classList.toggle('off', !k.live); c.classList.toggle('bad', !!warn);
+    if (q('.danger span').textContent !== (why || '') + warn) q('.danger span').textContent = (why || '') + warn;
+    q('.danger').hidden = !why && !warn; q('.danger button').hidden = !warn;
+    if (pending !== !!unstopped[k.device.id]) {
+      if (pending) unstopped[k.device.id] = 1; else delete unstopped[k.device.id];
+      try { localStorage.unstopped = JSON.stringify(unstopped); } catch (e) { console.warn(e); }   // full storage must not break STOP ALL
+    }
     q('.name').textContent = label(k);
     q('.bat').textContent = s.battery != null ? `🔋 ${s.battery}%` : '';
     q('.bat').classList.toggle('low', s.battery <= 20);
-    q('.state').textContent = !k.live ? 'Not connected…' : !ok ? 'Connecting…' : riding ? `Riding ${clock(s.remaining)}` : s.on ? 'Ready' : 'Stopped';
-    q('.state').classList.toggle('riding', riding);
-    q('.ride').textContent = riding ? 'Change time left' : 'Start ride';
+    q('.state').textContent = pending ? (warn ? 'Stop it by hand!' : 'Stopping…') : !k.live ? (warn ? 'Lost contact!' : 'Not connected…')
+      : !ok ? 'Connecting…' : run ? `Riding ${clock(s.remaining)}` : s.on ? 'Ready' : 'Stopped';
+    q('.state').classList.toggle('riding', run);
+    q('.ride').textContent = run ? 'Change time left' : 'Start ride';
     q('.alert').hidden = !faults.length; q('.alert').textContent = '⚠ ' + faults.join(', ');
     c.querySelectorAll('[data-m]').forEach(b => b.classList.toggle('on', ok && s.mode === +b.dataset.m));
-    c.querySelectorAll('.row button, .stop').forEach(b => b.disabled = !ok);
+    c.querySelectorAll('.row button').forEach(b => b.disabled = !ok || pending && b.className === 'go');   // STOP is never disabled
     const box = $('karts');            // only move a card when the sort order changed, never mid-tap
     if (box.children[i] !== c) box.insertBefore(c, box.children[i] || null);
   });
+  const bad = list.filter(warning).map(label);   // the card may be off screen; the header never is
+  $('urgent').hidden = !bad.length; $('urgent').textContent = '⚠ Check now: ' + bad.join(', ');
   const first = list.find(ready);
   if (first && !document.querySelector('details').open) { $('sMax').value = first.s.maxSpeed; $('sPow').value = first.s.power; $('sSen').value = first.s.sens; }
   ['Max', 'Pow', 'Sen'].forEach(x => $('v' + x).textContent = $('s' + x).value);
@@ -189,10 +278,12 @@ $('add').onclick = async () => {
     await connect(d);
   } catch (e) { if (e.name !== 'NotFoundError') alert('Could not connect: ' + e.message); }
 };
-$('stopAll').onclick = () => karts.forEach(k => ready(k) && stop(k));
+$('stopAll').onclick = () => karts.forEach(k => stop(k));
 $('apply').onclick = () => {
   const [max, pow, sen] = ['sMax', 'sPow', 'sSen'].map(id => +$(id).value);
-  karts.forEach(k => ready(k) && send(k, cmdSettings(k, max, pow, sen)));
+  const all = [...karts.values()].filter(ready), busy = all.filter(riding);
+  all.forEach(k => riding(k) || send(k, cmdSettings(k, max, pow, sen)));
+  $('skipped').hidden = !busy.length; $('skipped').textContent = `Not changed because a ride is on: ${busy.map(label).join(', ')}. Apply again after the ride.`;
 };
 document.querySelectorAll('input[type=range]').forEach(i => i.oninput = render);
 
